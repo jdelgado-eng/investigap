@@ -77,6 +77,7 @@ def test_failed_delivery_leaves_no_pending_signup(mails):
 
 def test_registration_disabled_without_smtp_or_dev_flag(mails, monkeypatch):
     monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setattr(auth.mailer, "smtp_configured", lambda: False)
     monkeypatch.setattr(auth, "DEV_SHOW_CODE", False)
     with pytest.raises(ValueError, match="deshabilitado"):
         auth.start_registration("Ana Torres", "ana@uni.pe", "una-clave-larga-1")
