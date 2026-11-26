@@ -71,7 +71,7 @@ TITLE = "Large Language Models for Systematic Reviews and Information Systems Re
 
 def test_title_near_top_of_page_is_not_taken_as_the_journal():
     """Estilo arXiv: el título (fuente grande) queda en la franja superior y contiene palabras como Reviews/Systems."""
-    data = _pdf_meta([(TITLE, 17, 800), ("Ana Torres, Daniel Paz", 12, 760), ("Abstract", 9, 720)])
+    data = _pdf_meta([(TITLE, 13, 800), ("Ana Torres, Daniel Paz", 12, 760), ("Abstract", 9, 720)])
     paper = extract_pdf_metadata(data, "p.pdf")
     assert paper["title"] == TITLE
     assert paper["journal"] == ""
@@ -80,7 +80,7 @@ def test_title_near_top_of_page_is_not_taken_as_the_journal():
 
 def test_wrong_embedded_pdf_title_loses_against_the_visible_title():
     """El campo Title incrustado suele ser basura (nombre de archivo, «Elsevier Editorial System»...)."""
-    data = _pdf_meta([("Journal of Applied Research", 9, 810), (TITLE, 17, 700),
+    data = _pdf_meta([("Journal of Applied Research", 9, 810), (TITLE, 13, 700),
                       ("Ana Torres, Daniel Paz", 12, 672), ("Abstract", 9, 640)],
                      title_meta="Elsevier Editorial System(tm) for Information Processing Manuscript Draft")
     paper = extract_pdf_metadata(data, "p.pdf")
