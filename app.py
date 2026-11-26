@@ -8,7 +8,7 @@ from investigap.ui.repository import render as repository
 from investigap.ui.results import render as results
 from investigap.ui.dashboard import render as dashboard
 
-st.set_page_config(page_title="InvestiGAP — Investigación científica", page_icon="📚", layout="wide")
+st.set_page_config(page_title="InvestiGAP - Investigación científica", page_icon="📚", layout="wide")
 apply_style()
 
 
