@@ -1,0 +1,151 @@
+import pytest
+from investigap.file_search import GeminiGateway, GatewayError, is_retryable
+
+
+class Boom(Exception):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+class FakeInteractions:
+    def __init__(self, behavior):
+        self.behavior, self.calls = behavior, []
+
+    def create(self, model, input, tools):
+        self.calls.append(model)
+        return self.behavior(model, len(self.calls))
+
+
+class FakeClient:
+    def __init__(self, behavior):
+        self.interactions = FakeInteractions(behavior)
+
+
+class Resp:
+    output_text = "texto ok"
+    steps = []
+
+
+def make(behavior, **kw):
+    sleeps = []
+    gw = GeminiGateway("k", model="principal", client=FakeClient(behavior),
+                       sleep=sleeps.append, **kw)
+    return gw, sleeps
+
+
+def test_is_retryable():
+    assert is_retryable(Boom(503, "UNAVAILABLE: model is overloaded"))
+    assert is_retryable(Exception("The model is experiencing high demand"))
+    assert not is_retryable(Boom(400, "API key not valid"))
+
+
+def test_reintenta_y_se_recupera():
+    def behavior(model, n):
+        if n < 3:
+            raise Boom(503, "high demand")
+        return Resp()
+    gw, sleeps = make(behavior, fallbacks=[], max_retries=5)
+    text, _ = gw.generate("store", "p")
+    assert text == "texto ok" and len(sleeps) == 2
+
+
+def test_cambia_a_modelo_de_respaldo():
+    def behavior(model, n):
+        if model == "principal":
+            raise Boom(503, "overloaded")
+        return Resp()
+    gw, _ = make(behavior, fallbacks=["respaldo"], max_retries=1)
+    gw.generate("store", "p")
+    assert gw.client.interactions.calls == ["principal", "principal", "respaldo"]
+    assert gw.model_used == "respaldo"
+
+
+def test_error_no_transitorio_no_reintenta():
+    def behavior(model, n):
+        raise Boom(400, "API key not valid")
+    gw, sleeps = make(behavior, fallbacks=["respaldo"])
+    with pytest.raises(Boom):
+        gw.generate("store", "p")
+    assert sleeps == []
+
+
+def test_agota_todo_y_da_mensaje_claro():
+    def behavior(model, n):
+        raise Boom(503, "overloaded")
+    gw, _ = make(behavior, fallbacks=["respaldo"], max_retries=1)
+    with pytest.raises(GatewayError, match="no respondió"):
+        gw.generate("store", "p")
+
+
+def test_deadline_stops_waiting_early():
+    """Con un tope de tiempo agotado no se encadenan reintentos ni esperas largas."""
+    def behavior(model, n):
+        raise Boom(503, "overloaded")
+    gw, sleeps = make(behavior, fallbacks=["respaldo"], max_retries=5, deadline_s=0)
+    with pytest.raises(GatewayError):
+        gw.generate("store", "p")
+    assert sleeps == []
+    assert len(gw.client.interactions.calls) <= 2
+
+
+def test_fallback_list_is_not_empty_by_default():
+    from investigap.config import MODEL_FALLBACKS
+    assert MODEL_FALLBACKS, "sin respaldos, el mensaje de error sería engañoso"
+
+
+RETIRED = ("This model models/gemini-2.5-flash is no longer available to new users. "
+           "Please update your code to use models/gemini-3.8-flash for the latest features and improvements.")
+
+
+def test_retired_model_is_skipped_without_retries_or_waiting():
+    """El 404 de la v4 («no longer available to new users») no debe cortar la auditoría."""
+    def behavior(model, n):
+        if model == "retirado":
+            raise Boom(404, RETIRED)
+        return Resp()
+    gw, sleeps = make(behavior, fallbacks=["vigente"], max_retries=3)
+    text, _ = gw.generate("store", "p", model="retirado")
+    assert text == "texto ok" and gw.model_used == "principal"       # el principal sirve de respaldo del juez
+    assert gw.client.interactions.calls == ["retirado", "principal"]
+    assert sleeps == []
+
+
+def test_when_every_model_is_retired_the_message_tells_what_to_do():
+    def behavior(model, n):
+        raise Boom(404, RETIRED)
+    gw, _ = make(behavior, fallbacks=["b"])
+    with pytest.raises(GatewayError, match="Ninguno de los modelos configurados está disponible") as err:
+        gw.generate("store", "p")
+    assert "secrets.toml" in str(err.value) and "diagnostico_gemini" in str(err.value)
+
+
+def test_404_that_is_not_about_the_model_is_not_masked():
+    from investigap.file_search import is_model_unavailable
+    assert is_model_unavailable(Boom(404, RETIRED))
+    assert is_model_unavailable(Boom(400, "models/foo is not supported for generateContent"))
+    assert not is_model_unavailable(Boom(404, "File fileSearchStores/x not found"))   # no menciona al modelo
+    def behavior(model, n):
+        raise Boom(404, "File fileSearchStores/x not found")
+    gw, _ = make(behavior, fallbacks=["b"])
+    with pytest.raises(Boom):
+        gw.generate("store", "p")
+    assert gw.client.interactions.calls == ["principal"]
+
+
+def test_defaults_do_not_point_to_retired_models(monkeypatch):
+    from investigap import config
+    assert not any("2.5" in m for m in [config.MODEL_DEFAULT, config.JUDGE_MODEL, *config.MODEL_FALLBACKS])
+
+
+def test_config_can_be_overridden_from_environment(monkeypatch):
+    import importlib
+    from investigap import config
+    monkeypatch.setenv("INVESTIGAP_JUDGE_MODEL", "mi-modelo")
+    monkeypatch.setenv("INVESTIGAP_MODEL_FALLBACKS", "x, y")
+    try:
+        importlib.reload(config)
+        assert config.JUDGE_MODEL == "mi-modelo" and config.MODEL_FALLBACKS == ["x", "y"]
+    finally:
+        monkeypatch.delenv("INVESTIGAP_JUDGE_MODEL"); monkeypatch.delenv("INVESTIGAP_MODEL_FALLBACKS")
+        importlib.reload(config)

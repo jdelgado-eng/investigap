@@ -1,0 +1,165 @@
+"""Autenticación para el prototipo académico, sin roles ni credenciales por defecto.
+
+PBKDF2-HMAC-SHA256 con sal aleatoria. El alta exige verificar el correo: se envía un
+código de 6 dígitos (válido 10 min, 5 intentos, reenvío limitado) y la cuenta solo se
+crea cuando el código vuelto a digitar coincide. Así no se pueden registrar direcciones
+inexistentes ni ajenas.
+"""
+from __future__ import annotations
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from investigap.config import (ROOT, SIGNUP_CODE_TTL_MIN, SIGNUP_CODE_MAX_ATTEMPTS,
+                               SIGNUP_RESEND_COOLDOWN_S, SIGNUP_MAX_CODES_PER_HOUR, DEV_SHOW_CODE)
+from investigap import mailer
+from investigap.storage import db
+
+ITERATIONS = 310_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ITERATIONS)
+    return f"pbkdf2_sha256${ITERATIONS}${salt.hex()}${key.hex()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        _, count, salt, key = encoded.split("$")
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), int(count))
+        return hmac.compare_digest(actual, bytes.fromhex(key))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _legacy_user(email: str):
+    """Migración al iniciar sesión desde users_db.json de la versión original."""
+    legacy_path = ROOT / "users_db.json"
+    if not legacy_path.exists():
+        return None
+    try:
+        user = json.loads(legacy_path.read_text(encoding="utf-8")).get(email)
+        return user if isinstance(user, dict) else None
+    except (ValueError, OSError):
+        return None
+
+
+def login(email: str, password: str) -> str | None:
+    email = email.strip().lower()
+    with db() as conn:
+        account = conn.execute("SELECT name,password_hash FROM users WHERE email=?", (email,)).fetchone()
+        if account:
+            return account["name"] if verify_password(password, account["password_hash"]) else None
+    legacy = _legacy_user(email)
+    if legacy and hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), legacy.get("password_hash", "")):
+        # Actualizar al algoritmo con sal en el primer inicio de sesión exitoso.
+        encoded = hash_password(password)
+        with db() as conn:
+            conn.execute("INSERT OR IGNORE INTO users VALUES (?,?,?)",
+                         (email, str(legacy.get("name", "Investigador")), encoded))
+        return str(legacy.get("name", "Investigador"))
+    return None
+
+
+EMAIL_RE = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]{2,}")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _code_hash(email: str, code: str) -> str:
+    # El código es corto: se almacena con HMAC ligado al correo (no se guarda en claro).
+    return hmac.new(email.encode(), code.encode(), hashlib.sha256).hexdigest()
+
+
+def _validate_new_account(name: str, email: str, password: str) -> str:
+    email = email.strip().lower()
+    if len(name.strip()) < 3:
+        raise ValueError("Introduce un nombre de al menos 3 caracteres")
+    if not EMAIL_RE.fullmatch(email):
+        raise ValueError("El correo electrónico no es válido")
+    if len(password) < 10:
+        raise ValueError("Utiliza una contraseña de al menos 10 caracteres")
+    if _legacy_user(email):
+        raise ValueError("El correo ya existe en la base anterior. Inicia sesión para migrarlo")
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+            raise ValueError("El correo electrónico ya está registrado")
+    return email
+
+
+def start_registration(name: str, email: str, password: str, *, send=None) -> str | None:
+    """Paso 1: valida los datos y envía el código. No crea la cuenta todavía.
+
+    Devuelve el código SOLO si INVESTIGAP_DEV_SHOW_CODE=1 y no hay SMTP (desarrollo local);
+    en cualquier otro caso devuelve None. `send` permite inyectar un envío falso en pruebas.
+    """
+    email = _validate_new_account(name, email, password)
+    sender = send or mailer.send_mail
+    if send is None and not mailer.smtp_configured() and not DEV_SHOW_CODE:
+        raise ValueError("El registro está deshabilitado: el servidor aún no tiene correo configurado "
+                         "(SMTP). Contacta al administrador de InvestiGAP.")
+    now = _now()
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT last_sent, sent_log FROM signups WHERE email=?", (email,)).fetchone()
+        sent_log = json.loads(row["sent_log"]) if row else []
+        recent = [t for t in sent_log if now - datetime.fromisoformat(t) < timedelta(hours=1)]
+        if row and (now - datetime.fromisoformat(row["last_sent"])).total_seconds() < SIGNUP_RESEND_COOLDOWN_S:
+            wait = int(SIGNUP_RESEND_COOLDOWN_S - (now - datetime.fromisoformat(row["last_sent"])).total_seconds()) + 1
+            raise ValueError(f"Espera {wait} s antes de pedir otro código")
+        if len(recent) >= SIGNUP_MAX_CODES_PER_HOUR:
+            raise ValueError("Se alcanzó el límite de códigos por hora para este correo. Inténtalo más tarde")
+        code = f"{secrets.randbelow(10**6):06d}"
+        conn.execute(
+            "INSERT OR REPLACE INTO signups (email,name,password_hash,code_hash,expires_at,attempts,last_sent,sent_log) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (email, name.strip(), hash_password(password), _code_hash(email, code),
+             (now + timedelta(minutes=SIGNUP_CODE_TTL_MIN)).isoformat(), 0, now.isoformat(),
+             json.dumps(recent + [now.isoformat()])))
+    if send is None and not mailer.smtp_configured():
+        return code  # modo desarrollo explícito
+    try:
+        sender(email, "Tu código de verificación de InvestiGAP",
+               f"Hola {name.strip()},\n\nTu código de verificación es: {code}\n\n"
+               f"Vence en {SIGNUP_CODE_TTL_MIN} minutos. Si no creaste una cuenta en InvestiGAP, ignora este mensaje.\n")
+    except Exception:
+        with db() as conn:  # no dejar un alta pendiente que el usuario nunca recibió
+            conn.execute("DELETE FROM signups WHERE email=?", (email,))
+        raise
+    return None
+
+
+def confirm_registration(email: str, code: str) -> str:
+    """Paso 2: crea la cuenta si el código es correcto, vigente y no agotó los intentos."""
+    email = email.strip().lower()
+    code = re.sub(r"\D", "", code or "")
+    error, name = None, ""
+    # Los errores se lanzan DESPUÉS de cerrar la transacción: si se lanzaran dentro, el
+    # rollback desharía el conteo de intentos y el borrado de códigos vencidos.
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM signups WHERE email=?", (email,)).fetchone()
+        if not row:
+            error = "No hay un registro pendiente para este correo. Solicita un código nuevo"
+        elif _now() > datetime.fromisoformat(row["expires_at"]):
+            conn.execute("DELETE FROM signups WHERE email=?", (email,))
+            error = "El código venció. Solicita uno nuevo"
+        elif row["attempts"] >= SIGNUP_CODE_MAX_ATTEMPTS:
+            conn.execute("DELETE FROM signups WHERE email=?", (email,))
+            error = "Demasiados intentos. Solicita un código nuevo"
+        elif len(code) != 6 or not hmac.compare_digest(_code_hash(email, code), row["code_hash"]):
+            conn.execute("UPDATE signups SET attempts=attempts+1 WHERE email=?", (email,))
+            left = SIGNUP_CODE_MAX_ATTEMPTS - row["attempts"] - 1
+            error = f"Código incorrecto. Intentos restantes: {max(left, 0)}"
+        else:
+            conn.execute("INSERT OR IGNORE INTO users VALUES (?,?,?)", (email, row["name"], row["password_hash"]))
+            conn.execute("DELETE FROM signups WHERE email=?", (email,))
+            name = row["name"]
+    if error:
+        raise ValueError(error)
+    return name
