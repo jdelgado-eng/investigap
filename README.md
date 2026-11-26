@@ -1,6 +1,6 @@
 # InvestiGAP · Revisión 4 
 
-Plataforma académica modular para organizar un corpus documental, construir un único informe de Estado del Arte, consultar la trazabilidad de las fuentes y calcular **automáticamente** métricas técnicas de evaluación del modelo (LLM-as-a-Judge).
+Plataforma académica modular para organizar un corpus documental, construir un único informe de Estado del Arte, consultar la trazabilidad de las fuentes y calcular automáticamente métricas técnicas de evaluación del modelo (LLM-as-a-Judge).
 
 La estructura del documento sigue la *Guía académica para la investigación* (PUCP, 2021) y la redacción analítica sigue a Rodríguez-Sánchez (2026). Los cinco principios de Londoño et al. (2016) (finalidad, coherencia, fidelidad, integración y comprensión) operan como requisitos de calidad de cada sección. La plataforma no realiza búsquedas externas: analiza los PDF que el investigador proporciona.
 
