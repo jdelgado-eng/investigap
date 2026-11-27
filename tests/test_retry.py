@@ -149,3 +149,53 @@ def test_config_can_be_overridden_from_environment(monkeypatch):
     finally:
         monkeypatch.delenv("INVESTIGAP_JUDGE_MODEL"); monkeypatch.delenv("INVESTIGAP_MODEL_FALLBACKS")
         importlib.reload(config)
+
+
+class TimeoutBoom(Exception):
+    pass
+
+
+def test_timeout_moves_to_next_model_without_repeating_or_waiting():
+    """Una generación que agotó el tiempo no se repite en el mismo modelo (ahorra 3+ min por intento)."""
+    def behavior(model, n):
+        if model == "principal":
+            raise TimeoutBoom("Request timed out.")
+        return Resp()
+    gw, sleeps = make(behavior, fallbacks=["respaldo"], max_retries=3)
+    text, _ = gw.generate("store", "p")
+    assert text == "texto ok" and gw.model_used == "respaldo"
+    assert gw.client.interactions.calls == ["principal", "respaldo"] and sleeps == []
+
+
+def test_all_models_timing_out_gives_clear_recoverable_error():
+    def behavior(model, n):
+        raise TimeoutBoom("Request timed out.")
+    gw, _ = make(behavior, fallbacks=["respaldo"])
+    with pytest.raises(GatewayError, match="no respondió a tiempo"):
+        gw.generate("store", "p")
+
+
+def test_generate_text_streams_chunks(monkeypatch):
+    import sys, types as pytypes
+    fake_types = pytypes.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = lambda **kw: kw
+    fake_genai = pytypes.ModuleType("google.genai"); fake_genai.types = fake_types
+    fake_google = pytypes.ModuleType("google"); fake_google.genai = fake_genai
+    for name, mod in (("google", fake_google), ("google.genai", fake_genai), ("google.genai.types", fake_types)):
+        sys.modules[name] = mod
+
+    class Chunk:
+        def __init__(self, text): self.text = text
+
+    class Models:
+        def generate_content_stream(self, model, contents, config):
+            return iter([Chunk("Hola "), Chunk(None), Chunk("mundo")])
+
+    class Client:
+        models = Models()
+    try:
+        gw = GeminiGateway("k", model="principal", client=Client(), fallbacks=[])
+        assert gw.generate_text("p") == "Hola mundo"
+    finally:
+        for name in ("google", "google.genai", "google.genai.types"):
+            sys.modules.pop(name, None)
