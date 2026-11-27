@@ -81,3 +81,77 @@ def test_registration_disabled_without_smtp_or_dev_flag(mails, monkeypatch):
     monkeypatch.setattr(auth, "DEV_SHOW_CODE", False)
     with pytest.raises(ValueError, match="deshabilitado"):
         auth.start_registration("Ana Torres", "ana@uni.pe", "una-clave-larga-1")
+
+
+# ── Recuperación de contraseña ───────────────────────────────────────────────
+def _make_account(sent, send, email="ana@uni.pe", password="una-clave-larga-1"):
+    auth.start_registration("Ana Torres", email, password, send=send)
+    auth.confirm_registration(email, _code(sent))
+    sent.clear()
+
+
+def test_password_reset_changes_password_with_valid_code(mails):
+    sent, send = mails
+    _make_account(sent, send)
+    assert auth.start_password_reset("ana@uni.pe", send=send) is None and len(sent) == 1
+    with pytest.raises(ValueError, match="10 caracteres"):
+        auth.confirm_password_reset("ana@uni.pe", _code(sent), "corta")
+    auth.confirm_password_reset("ana@uni.pe", _code(sent), "nueva-clave-larga-2")
+    assert auth.login("ana@uni.pe", "una-clave-larga-1") is None
+    assert auth.login("ana@uni.pe", "nueva-clave-larga-2") == "Ana Torres"
+    with pytest.raises(ValueError, match="solicitud pendiente"):       # el código es de un solo uso
+        auth.confirm_password_reset("ana@uni.pe", _code(sent), "otra-clave-larga-3")
+
+
+def test_reset_does_not_reveal_whether_the_email_exists(mails):
+    sent, send = mails
+    assert auth.start_password_reset("nadie@uni.pe", send=send) is None
+    assert sent == []                                                  # no se envía nada, pero no hay error visible
+    with pytest.raises(ValueError, match="solicitud pendiente"):
+        auth.confirm_password_reset("nadie@uni.pe", "123456", "nueva-clave-larga-2")
+
+
+def test_reset_wrong_code_locks_after_five_attempts_and_expired_code_fails(mails, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    sent, send = mails
+    _make_account(sent, send)
+    auth.start_password_reset("ana@uni.pe", send=send)
+    good = _code(sent)
+    bad = "000000" if good != "000000" else "111111"
+    for left in (4, 3, 2, 1, 0):
+        with pytest.raises(ValueError, match=f"restantes: {left}"):
+            auth.confirm_password_reset("ana@uni.pe", bad, "nueva-clave-larga-2")
+    with pytest.raises(ValueError, match="Demasiados intentos"):
+        auth.confirm_password_reset("ana@uni.pe", good, "nueva-clave-larga-2")
+    assert auth.login("ana@uni.pe", "una-clave-larga-1") == "Ana Torres"   # la contraseña no cambió
+    sent.clear()
+    monkeypatch.setattr(auth, "SIGNUP_RESEND_COOLDOWN_S", 0)
+    auth.start_password_reset("ana@uni.pe", send=send)
+    monkeypatch.setattr(auth, "_now", lambda: datetime.now(timezone.utc) + timedelta(minutes=11))
+    with pytest.raises(ValueError, match="venció"):
+        auth.confirm_password_reset("ana@uni.pe", _code(sent), "nueva-clave-larga-2")
+
+
+def test_reset_requests_are_rate_limited(mails):
+    sent, send = mails
+    _make_account(sent, send)
+    auth.start_password_reset("ana@uni.pe", send=send)
+    with pytest.raises(ValueError, match="Espera"):
+        auth.start_password_reset("ana@uni.pe", send=send)
+
+
+def test_reset_for_legacy_json_account_migrates_it(mails, tmp_path, monkeypatch):
+    import json, hashlib
+    sent, send = mails
+    (tmp_path / "users_db.json").write_text(json.dumps({"viejo@uni.pe": {"name": "Usuario Viejo",
+        "password_hash": hashlib.sha256(b"vieja-clave").hexdigest()}}))
+    assert auth.start_password_reset("viejo@uni.pe", send=send) is None and len(sent) == 1
+    auth.confirm_password_reset("viejo@uni.pe", _code(sent), "nueva-clave-larga-2")
+    assert auth.login("viejo@uni.pe", "nueva-clave-larga-2") == "Usuario Viejo"
+
+
+def test_reset_disabled_without_smtp(mails, monkeypatch):
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setattr(auth, "DEV_SHOW_CODE", False)
+    with pytest.raises(ValueError, match="no está disponible"):
+        auth.start_password_reset("ana@uni.pe")
