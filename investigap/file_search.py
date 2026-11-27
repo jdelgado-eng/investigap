@@ -48,6 +48,11 @@ def is_model_unavailable(exc: Exception) -> bool:
             or "is not supported" in text or "not supported for" in text)
 
 
+def is_timeout(exc: Exception) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "timed out" in text or "timeout" in text
+
+
 def read_config() -> tuple[str | None, str]:
     key = None
     try:
@@ -117,6 +122,13 @@ class GeminiGateway:
                     if not is_retryable(exc):
                         raise
                     last_exc = exc
+                    if is_timeout(exc):
+                        # Repetir una generación que ya agotó 3 min en el mismo modelo rara vez ayuda:
+                        # se pasa al siguiente modelo y, si todos fallan, la ronda siguiente del trabajo reintenta.
+                        if progress:
+                            progress(f"{current} agotó el tiempo de espera; probando otro modelo...")
+                        skipped = True
+                        break
                     if attempt == self.max_retries:
                         break
                     wait = self.backoff_base * (2 ** attempt) + random.uniform(0, 1)
@@ -256,13 +268,24 @@ class GeminiGateway:
             raise GatewayError("Gemini devolvió una respuesta vacía. Se ha conservado el avance previo")
         return output, citations
 
+    def _stream_text(self, model: str, prompt: str, temperature: float) -> str:
+        """Genera en streaming: la conexión recibe datos de forma continua y no agota el tiempo de lectura
+        mientras el modelo redacta un texto largo."""
+        from google.genai import types
+        config = types.GenerateContentConfig(temperature=temperature)
+        stream = getattr(self.client.models, "generate_content_stream", None)
+        if stream is None:
+            return (getattr(self.client.models.generate_content(model=model, contents=prompt, config=config), "text", "") or "").strip()
+        parts = []
+        for chunk in stream(model=model, contents=prompt, config=config):
+            piece = getattr(chunk, "text", None)
+            if piece:
+                parts.append(piece)
+        return "".join(parts).strip()
+
     def generate_text(self, prompt: str, progress=None, model: str | None = None, temperature: float = 0.2) -> str:
         """Generación sin File Search: para redactar a partir de texto ya recuperado (más rápida)."""
-        from google.genai import types
-        response = self._with_retry(lambda m: self.client.models.generate_content(
-            model=m, contents=prompt, config=types.GenerateContentConfig(temperature=temperature),
-        ), progress=progress, model=model)
-        result = (getattr(response, "text", None) or "").strip()
+        result = self._with_retry(lambda m: self._stream_text(m, prompt, temperature), progress=progress, model=model)
         if not result:
             raise GatewayError("Gemini devolvió una respuesta vacía. Se ha conservado el avance previo")
         return result
