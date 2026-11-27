@@ -58,6 +58,24 @@ for model in configured + extra:
 
 if not good:
     sys.exit("\nNingún modelo respondió. Revisa la clave y tu conexión.")
+
+# Prueba de latencia de una generación LARGA (como las secciones del reporte), con streaming.
+# Si esto tarda más de ~90 s en tu red, el problema es la conexión o la carga del modelo, no el código.
+print(f"\nGeneración larga (~350 palabras, streaming) con {good[0]}:")
+long_client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=180_000))
+t = time.time()
+try:
+    first = None
+    words = 0
+    for chunk in long_client.models.generate_content_stream(
+            model=good[0], contents="Redacta un texto académico de unas 350 palabras sobre revisión de literatura asistida por IA."):
+        if first is None:
+            first = time.time() - t
+        words += len((chunk.text or "").split())
+    print(f"  primer fragmento a los {first:.1f}s; total {time.time() - t:.1f}s; {words} palabras")
+    print("  ->", "RED/MODELO LENTOS: revisa proxy/VPN de la red y la cuota de tu clave" if time.time() - t > 90 else "tiempos normales")
+except Exception as e:
+    print(f"  FALLÓ: {type(e).__name__}: {str(e)[:150]}")
 print("\nSugerencia para .streamlit/secrets.toml:")
 print(f'INVESTIGAP_MODEL = "{good[0]}"')
 print(f'INVESTIGAP_MODEL_FALLBACKS = "{",".join(good[1:3])}"')
