@@ -10,7 +10,10 @@ Los hilos no usan `st.*`: solo SQLite (`storage`) y el cliente de Gemini.
 """
 from __future__ import annotations
 import threading
+import time
 from investigap import storage
+from investigap.config import JOB_BUDGET_S, PARALLEL_SECTIONS
+from investigap.file_search import GatewayError, is_retryable
 from investigap.pipeline import run_case
 from investigap.judge import audit_case
 
@@ -29,6 +32,60 @@ def is_interrupted(case: dict) -> bool:
     return case.get("status") == "en curso" and not is_running(case["id"])
 
 
+# (concurrencia, modo compacto): cada ronda es más conservadora que la anterior.
+ROUNDS = [(PARALLEL_SECTIONS, False), (2, True), (1, True)]
+
+
+def _recoverable(exc: Exception) -> bool:
+    """Fallos de red/saturación que merecen otra ronda; los errores de datos no."""
+    return isinstance(exc, (GatewayError, TimeoutError)) or is_retryable(exc)
+
+
+def execute(case_id: str, gateway, *, audit: bool = True, sleep=time.sleep, budget_s: float = JOB_BUDGET_S,
+            rounds=None) -> None:
+    """Análisis con reanudación automática y auditoría con un reintento.
+
+    Si una ronda termina con tiempo agotado o saturación, el trabajo espera y vuelve a ejecutar
+    `run_case`, que ya conserva lo hecho y solo repite las secciones pendientes, con menos
+    concurrencia y textos más cortos. El usuario no tiene que pulsar «Reanudar».
+    """
+    rounds = rounds or ROUNDS
+    started = time.monotonic()
+    case = storage.get_case(case_id)
+    if case and case.get("status") != "completo":
+        for number, (workers, compact) in enumerate(rounds, 1):
+            storage.patch_case(case_id, status="en curso", error="")
+            try:
+                if number > 1:
+                    storage.append_log(case_id, f"Ronda {number}/{len(rounds)}: concurrencia {workers}"
+                                                f"{', textos más compactos' if compact else ''}")
+                run_case(case_id, gateway, workers=workers, compact=compact)
+                break
+            except Exception as exc:
+                last = number == len(rounds)
+                out_of_time = time.monotonic() - started > budget_s
+                if not _recoverable(exc) or last or out_of_time:
+                    raise
+                wait = 15 * number
+                storage.append_log(case_id, f"Ronda {number} incompleta ({type(exc).__name__}); se conserva lo avanzado y "
+                                            f"se reintenta solo lo pendiente en {wait}s")
+                sleep(wait)
+    if audit:
+        for attempt in (1, 2):
+            try:
+                audit_case(case_id, gateway)
+                storage.patch_case(case_id, audit_error="")
+                break
+            except Exception as exc:  # la auditoría nunca invalida el reporte
+                storage.patch_case(case_id, audit_error=f"{type(exc).__name__}: {str(exc)[:220]}")
+                if attempt == 1 and _recoverable(exc):
+                    storage.append_log(case_id, "La auditoría no respondió; reintentando una vez")
+                    sleep(20)
+                    continue
+                storage.append_log(case_id, "La auditoría automática falló; se puede reintentar en el Dashboard")
+                break
+
+
 def start(case_id: str, gateway, *, audit: bool = True) -> bool:
     """Lanza (o reanuda) el caso. Devuelve False si ya había un trabajo activo."""
     with _lock:
@@ -38,17 +95,7 @@ def start(case_id: str, gateway, *, audit: bool = True) -> bool:
 
         def target():
             try:
-                case = storage.get_case(case_id)
-                if case and case.get("status") != "completo":
-                    storage.patch_case(case_id, status="en curso", error="")
-                    run_case(case_id, gateway)
-                if audit:
-                    try:
-                        audit_case(case_id, gateway)
-                        storage.patch_case(case_id, audit_error="")
-                    except Exception as exc:  # la auditoría nunca invalida el reporte
-                        storage.patch_case(case_id, audit_error=f"{type(exc).__name__}: {str(exc)[:220]}")
-                        storage.append_log(case_id, "La auditoría automática falló; se puede reintentar en el Dashboard")
+                execute(case_id, gateway, audit=audit)
             except Exception as exc:
                 # run_case ya guardó el error recuperable; esto cubre fallos fuera de él.
                 try:
