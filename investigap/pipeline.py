@@ -112,7 +112,7 @@ def _backbone(case: dict) -> str:
     return f"MATRIZ DE LITERATURA Y CATEGORÍAS (ya verificadas; úsalas como estructura común)\n{case.get('matriz', '')[:9000]}"
 
 
-def prompt_seccion(key: str, case: dict, papers: list[dict]) -> str:
+def prompt_seccion(key: str, case: dict, papers: list[dict], compact: bool = False) -> str:
     ctx = case["ctx"]
     tasks = {
         "tematica": """Agrupa los estudios por las categorías temáticas de la matriz y describe el panorama del
@@ -138,6 +138,8 @@ Un vacío NO es una limitación ni un tema ya resuelto en los textos. Cierra con
 articule los vacíos como oportunidades derivadas de las limitaciones.""",
     }
     words = next(w for k, _, _, w in BODY_SECTIONS if k == key)
+    if compact:   # rondas de reintento: textos más cortos terminan antes y fallan menos por tiempo de espera
+        words = int(words * 0.65)
     title = next(t for k, t, _, _ in BODY_SECTIONS if k == key)
     return f"""{_head(ctx, papers)}
 
@@ -158,7 +160,7 @@ def _body_digest(case: dict, limit: int = 14000) -> str:
     return "\n\n".join(parts)[:limit]
 
 
-def prompt_intro(case: dict, papers: list[dict]) -> str:
+def prompt_intro(case: dict, papers: list[dict], compact: bool = False) -> str:
     return f"""{_head(case['ctx'], papers)}
 
 CUERPO YA REDACTADO (para que la introducción anuncie fielmente su estructura):
@@ -171,12 +173,12 @@ SECCIÓN A REDACTAR: «Introducción». Debe, en prosa continua:
    investigador (no una búsqueda en bases de datos), con sus años y contextos; indica el criterio de
    análisis (matriz de literatura, categorías temáticas, análisis crítico);
 4) presentar la perspectiva desde la cual se trabaja y la estructura del documento.
-NO incluyas conclusiones. Extensión orientativa: 350 palabras.
+NO incluyas conclusiones. Extensión orientativa: {230 if compact else 350} palabras.
 Usa únicamente lo que consta en el cuerpo y el inventario.
 {FORMATO_SECCION}"""
 
 
-def prompt_reflexiones(case: dict, papers: list[dict]) -> str:
+def prompt_reflexiones(case: dict, papers: list[dict], compact: bool = False) -> str:
     return f"""{_head(case['ctx'], papers)}
 
 CUERPO YA REDACTADO:
@@ -186,7 +188,7 @@ SECCIÓN A REDACTAR: «Reflexiones finales». Expresa el posicionamiento crític
 estudio: qué respuesta permite ofrecer el corpus a la pregunta del estudio, los avances principales,
 los vacíos más relevantes y recomendaciones para futuras investigaciones. No es un resumen: sintetiza
 y valora. No introduzcas hechos ni citas que no estén en el cuerpo. Distingue lo que el corpus permite
-concluir de lo que requiere más evidencia. Extensión orientativa: 300 palabras.
+concluir de lo que requiere más evidencia. Extensión orientativa: {200 if compact else 300} palabras.
 {FORMATO_SECCION}"""
 
 
@@ -283,7 +285,7 @@ def _run_parallel(jobs: dict, info, workers: int):
     return results, first_error
 
 
-def run_case(case_id: str, gateway, progress=None) -> dict:
+def run_case(case_id: str, gateway, progress=None, *, workers: int = PARALLEL_SECTIONS, compact: bool = False) -> dict:
     """Reanuda desde el último paso válido, sin re-generar lo que ya existe."""
     def info(message):
         storage.append_log(case_id, str(message))
@@ -321,7 +323,7 @@ def run_case(case_id: str, gateway, progress=None) -> dict:
         if to_import:
             info(f"Importando {len(to_import)} PDF en paralelo...")
             results, error = _run_parallel(
-                {p["id"]: (lambda _log, p=p: gateway.import_pdf(store, p)) for p in to_import}, info, PARALLEL_SECTIONS)
+                {p["id"]: (lambda _log, p=p: gateway.import_pdf(store, p)) for p in to_import}, info, workers)
             indexed.update(results)
             case = storage.patch_case(case_id, status="en curso", stage="indexación", indexed_ids=sorted(indexed))
             if error:
@@ -346,9 +348,9 @@ def run_case(case_id: str, gateway, progress=None) -> dict:
 
             def make(key):
                 def job(log):
-                    return gateway.generate(store, prompt_seccion(key, snapshot, papers), progress=log)
+                    return gateway.generate(store, prompt_seccion(key, snapshot, papers, compact), progress=log)
                 return job
-            results, error = _run_parallel({k: make(k) for k in missing}, info, PARALLEL_SECTIONS)
+            results, error = _run_parallel({k: make(k) for k in missing}, info, workers)
             sources = case["sources"]
             for key, (text, cites) in results.items():
                 sections[key] = clean_section(text)
@@ -365,7 +367,7 @@ def run_case(case_id: str, gateway, progress=None) -> dict:
             info("Redactando introducción y reflexiones finales...")
             snapshot = {**case, "sections": sections}
             results, error = _run_parallel(
-                {k: (lambda log, build=build: gateway.generate_text(build(snapshot, papers), progress=log))
+                {k: (lambda log, build=build: gateway.generate_text(build(snapshot, papers, compact), progress=log))
                  for k, build in pending.items()}, info, 2)
             for key, text in results.items():
                 sections[key] = clean_section(text)
