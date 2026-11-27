@@ -46,9 +46,12 @@ JUDGE_MODEL = _setting("INVESTIGAP_JUDGE_MODEL", "gemini-3.8-flash")
 # ── Resiliencia ante 429/500/503/504 ─────────────────────────────────────────
 GEMINI_MAX_RETRIES = int(_setting("INVESTIGAP_MAX_RETRIES", "2"))   # por modelo
 GEMINI_BACKOFF_BASE = 3.0        # segundos; espera = base * 2**intento (+ jitter)
-GEMINI_TIMEOUT_MS = int(_setting("INVESTIGAP_TIMEOUT_MS", "120000"))  # por llamada
+GEMINI_TIMEOUT_MS = int(_setting("INVESTIGAP_TIMEOUT_MS", "180000"))  # por llamada
 # Tope de tiempo total por operación (reintentos + respaldos). Evita esperas de 5+ minutos.
-GEMINI_CALL_DEADLINE_S = float(_setting("INVESTIGAP_CALL_DEADLINE_S", "240"))
+GEMINI_CALL_DEADLINE_S = float(_setting("INVESTIGAP_CALL_DEADLINE_S", "330"))
+# Rondas automáticas: si una sección agota el tiempo, el propio trabajo repite SOLO lo pendiente con
+# menos concurrencia y textos más cortos (ver jobs.py). Tope total de tiempo por caso:
+JOB_BUDGET_S = float(_setting("INVESTIGAP_JOB_BUDGET_S", "1200"))
 PARALLEL_SECTIONS = int(_setting("INVESTIGAP_PARALLEL_SECTIONS", "3"))
 
 # ── Corpus ───────────────────────────────────────────────────────────────────
