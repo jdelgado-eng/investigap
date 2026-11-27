@@ -35,7 +35,7 @@ def _live_progress(case_id: str):
     case = get_case(case_id)
     running = jobs.is_running(case_id)
     if running:
-        st.info(f"⏳ **{case.get('stage', 'procesando')}** — el análisis continúa en el servidor; "
+        st.info(f"⏳ **{case.get('stage', 'procesando')}** - el análisis continúa en el servidor; "
                 "puedes cambiar de módulo sin interrumpirlo.")
         st.progress(_progress_ratio(case))
     for line in (case.get("log") or [])[-8:]:
