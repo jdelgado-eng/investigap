@@ -3,7 +3,7 @@
 PBKDF2-HMAC-SHA256 con sal aleatoria. El alta exige verificar el correo: se envía un
 código de 6 dígitos (válido 10 min, 5 intentos, reenvío limitado) y la cuenta solo se
 crea cuando el código vuelto a digitar coincide. Así no se pueden registrar direcciones
-inexistentes ni ajenas.
+inexistentes ni ajenas. La recuperación de contraseña usa el mismo mecanismo de código.
 """
 from __future__ import annotations
 import hashlib
@@ -163,3 +163,90 @@ def confirm_registration(email: str, code: str) -> str:
     if error:
         raise ValueError(error)
     return name
+
+
+# ── Recuperación de contraseña ───────────────────────────────────────────────
+GENERIC_RESET_MESSAGE = "Si el correo está registrado, enviamos un código de recuperación. Revisa también el spam."
+
+
+def _account_exists(email: str) -> bool:
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone():
+            return True
+    return _legacy_user(email) is not None
+
+
+def start_password_reset(email: str, *, send=None) -> str | None:
+    """Envía un código si la cuenta existe. La respuesta es la misma exista o no (no revela qué correos
+    están registrados). Devuelve el código solo en modo desarrollo sin SMTP."""
+    email = email.strip().lower()
+    if not EMAIL_RE.fullmatch(email):
+        raise ValueError("El correo electrónico no es válido")
+    sender = send or mailer.send_mail
+    if send is None and not mailer.smtp_configured() and not DEV_SHOW_CODE:
+        raise ValueError("La recuperación de contraseña no está disponible: el servidor aún no tiene correo configurado.")
+    now = _now()
+    exists = _account_exists(email)
+    code = f"{secrets.randbelow(10**6):06d}"
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT last_sent, sent_log FROM password_resets WHERE email=?", (email,)).fetchone()
+        sent_log = json.loads(row["sent_log"]) if row else []
+        recent = [t for t in sent_log if now - datetime.fromisoformat(t) < timedelta(hours=1)]
+        if row and (now - datetime.fromisoformat(row["last_sent"])).total_seconds() < SIGNUP_RESEND_COOLDOWN_S:
+            wait = int(SIGNUP_RESEND_COOLDOWN_S - (now - datetime.fromisoformat(row["last_sent"])).total_seconds()) + 1
+            raise ValueError(f"Espera {wait} s antes de pedir otro código")
+        if len(recent) >= SIGNUP_MAX_CODES_PER_HOUR:
+            raise ValueError("Se alcanzó el límite de códigos por hora. Inténtalo más tarde")
+        if exists:
+            conn.execute(
+                "INSERT OR REPLACE INTO password_resets (email,code_hash,expires_at,attempts,last_sent,sent_log) VALUES (?,?,?,?,?,?)",
+                (email, _code_hash(email, code), (now + timedelta(minutes=SIGNUP_CODE_TTL_MIN)).isoformat(), 0,
+                 now.isoformat(), json.dumps(recent + [now.isoformat()])))
+    if not exists:
+        return None
+    if send is None and not mailer.smtp_configured():
+        return code  # modo desarrollo explícito
+    try:
+        sender(email, "Recupera tu contraseña de InvestiGAP",
+               f"Hola,\n\nTu código para restablecer la contraseña es: {code}\n\n"
+               f"Vence en {SIGNUP_CODE_TTL_MIN} minutos. Si no lo solicitaste, ignora este mensaje: tu contraseña sigue igual.\n")
+    except Exception:
+        with db() as conn:
+            conn.execute("DELETE FROM password_resets WHERE email=?", (email,))
+        raise
+    return None
+
+
+def confirm_password_reset(email: str, code: str, new_password: str) -> None:
+    """Cambia la contraseña si el código es correcto, vigente y no agotó los intentos."""
+    email = email.strip().lower()
+    code = re.sub(r"\D", "", code or "")
+    if len(new_password) < 10:
+        raise ValueError("Utiliza una contraseña de al menos 10 caracteres")
+    error = None
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM password_resets WHERE email=?", (email,)).fetchone()
+        if not row:
+            error = "No hay una solicitud pendiente para este correo. Pide un código nuevo"
+        elif _now() > datetime.fromisoformat(row["expires_at"]):
+            conn.execute("DELETE FROM password_resets WHERE email=?", (email,))
+            error = "El código venció. Pide uno nuevo"
+        elif row["attempts"] >= SIGNUP_CODE_MAX_ATTEMPTS:
+            conn.execute("DELETE FROM password_resets WHERE email=?", (email,))
+            error = "Demasiados intentos. Pide un código nuevo"
+        elif len(code) != 6 or not hmac.compare_digest(_code_hash(email, code), row["code_hash"]):
+            conn.execute("UPDATE password_resets SET attempts=attempts+1 WHERE email=?", (email,))
+            error = f"Código incorrecto. Intentos restantes: {max(SIGNUP_CODE_MAX_ATTEMPTS - row['attempts'] - 1, 0)}"
+        else:
+            encoded = hash_password(new_password)
+            existing = conn.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone()
+            if existing:
+                conn.execute("UPDATE users SET password_hash=? WHERE email=?", (encoded, email))
+            else:  # cuenta de la base anterior (users_db.json): se migra con la nueva contraseña
+                legacy = _legacy_user(email) or {}
+                conn.execute("INSERT INTO users VALUES (?,?,?)", (email, str(legacy.get("name", "Investigador")), encoded))
+            conn.execute("DELETE FROM password_resets WHERE email=?", (email,))
+    if error:
+        raise ValueError(error)
