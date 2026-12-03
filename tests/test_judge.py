@@ -64,7 +64,7 @@ class JudgeGateway:
     def __init__(self, bad_first=False):
         self.calls, self.bad_first, self.models = [], bad_first, []
 
-    def generate(self, store, prompt, progress=None, model=None):
+    def generate(self, store, prompt, progress=None, model=None, timeout_s=None, thinking=True):
         self.calls.append("search"); self.models.append(model)
         payload = {"afirmaciones": [{"texto": "a", "veredicto": "respaldada"}, {"texto": "b", "veredicto": "respaldada"}],
                    "citas": [{"cita": "(Torres et al., 2025)", "indice_articulo": 1, "atribucion": "correcta"}],
@@ -73,7 +73,7 @@ class JudgeGateway:
             return "no es json", []
         return json.dumps(payload), []
 
-    def generate_text(self, prompt, progress=None, model=None, temperature=0.2):
+    def generate_text(self, prompt, progress=None, model=None, temperature=0.2, timeout_s=None, thinking=True):
         self.calls.append("text"); self.models.append(model)
         if "METADATOS EXTRAÍDOS" in prompt:
             return json.dumps({"articulos": [{"n": 1, "titulo": "correcto", "autores": "correcto"},
