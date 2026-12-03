@@ -35,9 +35,6 @@ def db():
               id TEXT PRIMARY KEY, case_id TEXT NOT NULL,
               reviewer TEXT NOT NULL, phase TEXT NOT NULL,
               payload TEXT NOT NULL, created_at TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS sessions (
-              token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL,
-              created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS password_resets (
               email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires_at TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, last_sent TEXT NOT NULL,
@@ -47,6 +44,12 @@ def db():
               code_hash TEXT NOT NULL, expires_at TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, last_sent TEXT NOT NULL,
               sent_log TEXT NOT NULL DEFAULT '[]');
+            CREATE TABLE IF NOT EXISTS sessions (
+              token_hash TEXT PRIMARY KEY,
+              email TEXT NOT NULL,
+              name TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL);
         """)
         yield conn
         conn.commit()
