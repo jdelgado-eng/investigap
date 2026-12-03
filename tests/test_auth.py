@@ -152,6 +152,7 @@ def test_reset_for_legacy_json_account_migrates_it(mails, tmp_path, monkeypatch)
 
 def test_reset_disabled_without_smtp(mails, monkeypatch):
     monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.setattr(auth.mailer, "smtp_configured", lambda: False)
     monkeypatch.setattr(auth, "DEV_SHOW_CODE", False)
     with pytest.raises(ValueError, match="no está disponible"):
         auth.start_password_reset("ana@uni.pe")
