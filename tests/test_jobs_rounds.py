@@ -11,13 +11,13 @@ class FlakyGateway(DummyGateway):
         super().__init__()
         self.failures, self.seen_compact = failures, []
 
-    def generate(self, store, prompt, progress=None, model=None):
+    def generate(self, store, prompt, progress=None, model=None, timeout_s=None, thinking=True):
         if "SECCIÓN A REDACTAR" in prompt and "(cuerpo del trabajo)" in prompt:
             self.seen_compact.append("unas 357 palabras" in prompt or "unas 260 palabras" in prompt)
             if self.failures > 0:
                 self.failures -= 1
                 raise GatewayError("Gemini no respondió a tiempo (Request timed out)")
-        return super().generate(store, prompt, progress, model)
+        return super().generate(store, prompt, progress, model, timeout_s, thinking)
 
 
 @pytest.fixture
@@ -82,3 +82,17 @@ def test_audit_failure_never_invalidates_the_report_and_is_retried_once(case, mo
     done = storage.get_case(case["id"])
     assert done["status"] == "completo" and done["audit_error"].startswith("GatewayError")
     assert len(calls) == 2 and waits == [20]
+
+
+def test_each_round_is_more_patient_than_the_previous(case):
+    seen = []
+    class Timed(FlakyGateway):
+        attempt_timeout_s = 90
+        def generate(self, *a, **k):
+            seen.append(self.attempt_timeout_s)
+            return super().generate(*a, **k)
+    jobs.execute(case["id"], Timed(failures=5), audit=False, sleep=lambda s: None)
+    from investigap.config import ATTEMPT_TIMEOUT_S
+    assert seen[0] == ATTEMPT_TIMEOUT_S                      # ronda 1
+    assert seen[-1] == ATTEMPT_TIMEOUT_S * 1.7               # ronda 2, más paciente
+    assert seen[0] < seen[-1]
