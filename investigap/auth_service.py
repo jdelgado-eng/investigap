@@ -12,7 +12,7 @@ import json
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from investigap.config import (ROOT, SIGNUP_CODE_TTL_MIN, SIGNUP_CODE_MAX_ATTEMPTS,
+from investigap.config import (ROOT, SESSION_TTL_HOURS, SIGNUP_CODE_TTL_MIN, SIGNUP_CODE_MAX_ATTEMPTS,
                                SIGNUP_RESEND_COOLDOWN_S, SIGNUP_MAX_CODES_PER_HOUR, DEV_SHOW_CODE)
 from investigap import mailer
 from investigap.storage import db
@@ -248,5 +248,62 @@ def confirm_password_reset(email: str, code: str, new_password: str) -> None:
                 legacy = _legacy_user(email) or {}
                 conn.execute("INSERT INTO users VALUES (?,?,?)", (email, str(legacy.get("name", "Investigador")), encoded))
             conn.execute("DELETE FROM password_resets WHERE email=?", (email,))
+            conn.execute("DELETE FROM sessions WHERE email=?", (email,))   # sesiones previas dejan de valer
     if error:
         raise ValueError(error)
+
+
+# ── Sesión persistente (sobrevive a recargar la página) ──────────────────────
+# Streamlit crea una sesión NUEVA en cada recarga y pierde st.session_state. Tras iniciar sesión se emite un
+# token aleatorio (guardado solo como hash) que viaja en el parámetro ?s= de la URL y permite restaurarla.
+# Caduca tras SESSION_TTL_HOURS sin actividad y como máximo a los 7 días; «Cerrar sesión» lo revoca.
+SESSION_MAX_DAYS = 7
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def create_session(email: str, name: str) -> str:
+    token = secrets.token_urlsafe(32)
+    now = _now()
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(),))   # limpieza oportunista
+        conn.execute("INSERT INTO sessions VALUES (?,?,?,?,?)",
+                     (_token_hash(token), email.strip().lower(), name, now.isoformat(),
+                      (now + timedelta(hours=SESSION_TTL_HOURS)).isoformat()))
+    return token
+
+
+def resume_session(token: str | None) -> tuple[str, str] | None:
+    """Devuelve (nombre, correo) si el token es válido y vigente; renueva la ventana de inactividad."""
+    if not token or not isinstance(token, str) or len(token) > 200:
+        return None
+    now = _now()
+    with db() as conn:
+        row = conn.execute("SELECT * FROM sessions WHERE token_hash=?", (_token_hash(token),)).fetchone()
+        if not row:
+            return None
+        too_old = now - datetime.fromisoformat(row["created_at"]) > timedelta(days=SESSION_MAX_DAYS)
+        if now > datetime.fromisoformat(row["expires_at"]) or too_old:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (row["token_hash"],))
+            return None
+        exists = conn.execute("SELECT 1 FROM users WHERE email=?", (row["email"],)).fetchone()
+        if not exists:   # la cuenta fue eliminada
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (row["token_hash"],))
+            return None
+        conn.execute("UPDATE sessions SET expires_at=? WHERE token_hash=?",
+                     ((now + timedelta(hours=SESSION_TTL_HOURS)).isoformat(), row["token_hash"]))
+        return row["name"], row["email"]
+
+
+def end_session(token: str | None) -> None:
+    if token:
+        with db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (_token_hash(token),))
+
+
+def end_all_sessions(email: str) -> None:
+    """Se usa al restablecer la contraseña: cualquier sesión anterior deja de ser válida."""
+    with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE email=?", (email.strip().lower(),))
