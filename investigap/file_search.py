@@ -12,9 +12,10 @@ Resiliencia (revisión 4):
 from __future__ import annotations
 import os
 import random
+import threading
 import time
 from investigap.config import (MODEL_DEFAULT, MODEL_FALLBACKS, GEMINI_MAX_RETRIES, GEMINI_BACKOFF_BASE,
-                               GEMINI_TIMEOUT_MS, GEMINI_CALL_DEADLINE_S)
+                               GEMINI_TIMEOUT_MS, GEMINI_CALL_DEADLINE_S, ATTEMPT_TIMEOUT_S, THINKING_LEVEL)
 
 
 class GatewayError(RuntimeError):
@@ -53,6 +54,14 @@ def is_timeout(exc: Exception) -> bool:
     return "timed out" in text or "timeout" in text
 
 
+def is_thinking_rejection(exc: Exception) -> bool:
+    """El modelo/SDK no admite el parámetro de nivel de razonamiento: se reintenta sin él."""
+    if is_timeout(exc) or is_retryable(exc) or is_model_unavailable(exc):
+        return False
+    text = str(exc).lower()
+    return isinstance(exc, (TypeError, ValueError)) or "thinking" in text or "generation_config" in text
+
+
 def read_config() -> tuple[str | None, str]:
     key = None
     try:
@@ -76,7 +85,8 @@ class GeminiGateway:
     def __init__(self, api_key: str, model: str = MODEL_DEFAULT, client=None,
                  fallbacks: list[str] | None = None, max_retries: int = GEMINI_MAX_RETRIES,
                  backoff_base: float = GEMINI_BACKOFF_BASE, sleep=time.sleep,
-                 deadline_s: float = GEMINI_CALL_DEADLINE_S):
+                 deadline_s: float = GEMINI_CALL_DEADLINE_S, attempt_timeout_s: float = ATTEMPT_TIMEOUT_S,
+                 thinking_level: str | None = THINKING_LEVEL):
         if not api_key and client is None:
             raise GatewayError("El servicio Gemini no está configurado en el servidor. Define GEMINI_API_KEY en .streamlit/secrets.toml o como variable de entorno.")
         self.model = model
@@ -85,6 +95,9 @@ class GeminiGateway:
         self.max_retries = max_retries
         self.backoff_base = backoff_base
         self.deadline_s = deadline_s
+        self.attempt_timeout_s = attempt_timeout_s   # lo ajusta cada ronda del trabajo (jobs.py)
+        self.thinking_level = thinking_level
+        self._thinking_ok = True
         self._sleep = sleep
         if client is None:
             from google import genai
@@ -104,6 +117,7 @@ class GeminiGateway:
         # El modelo principal de la pasarela también sirve de respaldo para una llamada con otro modelo (p. ej. el juez).
         order = list(dict.fromkeys([primary, self.model, *backups]))
         started = time.monotonic()
+        limit = max(self.deadline_s, self.attempt_timeout_s * 3)
         last_exc, unavailable = None, []
         for current in order:
             skipped = False
@@ -132,12 +146,12 @@ class GeminiGateway:
                     if attempt == self.max_retries:
                         break
                     wait = self.backoff_base * (2 ** attempt) + random.uniform(0, 1)
-                    if time.monotonic() - started + wait > self.deadline_s:
+                    if time.monotonic() - started + wait > limit:
                         break
                     if progress:
                         progress(f"Gemini saturado ({current}); reintento {attempt + 1}/{self.max_retries} en {wait:.0f}s...")
                     self._sleep(wait)
-            if time.monotonic() - started > self.deadline_s:
+            if time.monotonic() - started > limit:
                 break
             if progress and not skipped:
                 progress(f"{current} sigue sin responder; probando modelo de respaldo si existe...")
@@ -154,9 +168,31 @@ class GeminiGateway:
             f"desde la sección pendiente. Detalle: {type(last_exc).__name__}: {str(last_exc)[:150]}"
         ) from last_exc
 
+    def _bounded(self, fn, seconds: float | None):
+        """Ejecuta fn con un límite de tiempo PROPIO. Si no termina, se abandona (el hilo queda huérfano,
+        pero el trabajo sigue): el timeout interno del SDK puede tardar varias veces lo configurado."""
+        if not seconds or seconds <= 0:
+            return fn()
+        box: dict = {}
+
+        def runner():
+            try:
+                box["value"] = fn()
+            except BaseException as exc:  # se relanza en el hilo que espera
+                box["error"] = exc
+
+        thread = threading.Thread(target=runner, daemon=True, name="investigap-gemini-call")
+        thread.start()
+        thread.join(seconds)
+        if thread.is_alive():
+            raise TimeoutError(f"Request timed out: sin respuesta de Gemini tras {seconds:.0f}s")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
     # ── File Search ──────────────────────────────────────────────────────────
     def create_store(self, name: str) -> str:
-        store = self.client.file_search_stores.create(config={"display_name": name})
+        store = self._bounded(lambda: self.client.file_search_stores.create(config={"display_name": name}), 90)
         if not getattr(store, "name", None):
             raise GatewayError("Gemini no devolvió el identificador del File Search Store")
         return store.name
@@ -195,7 +231,7 @@ class GeminiGateway:
                     "custom_metadata": metadata,
                 },
             )
-        op = self._with_retry(_upload)
+        op = self._with_retry(lambda m: self._bounded(lambda: _upload(m), 300))
         self.wait_operation(op)
 
     def list_documents(self, store: str) -> list[dict]:
@@ -236,13 +272,55 @@ class GeminiGateway:
             time.sleep(3)
 
     # ── Generación ───────────────────────────────────────────────────────────
-    def generate(self, store: str, prompt: str, progress=None, model: str | None = None) -> tuple[str, list[dict]]:
-        """Interactions API con File Search: extrae texto y anotaciones genuinas de file_citation."""
-        response = self._with_retry(lambda m: self.client.interactions.create(
-            model=m,
-            input=prompt,
-            tools=[{"type": "file_search", "file_search_store_names": [store]}],
-        ), progress=progress, model=model)
+    def _with_thinking(self, call, use_thinking: bool):
+        """call(level) -> resultado. Si el modelo rechaza el nivel de razonamiento, se desactiva y se repite."""
+        level = self.thinking_level if (use_thinking and self._thinking_ok) else None
+        try:
+            return call(level)
+        except Exception as exc:
+            if level and is_thinking_rejection(exc):
+                self._thinking_ok = False
+                return call(None)
+            raise
+
+    def _interactions(self, store: str, prompt: str, model: str, use_thinking: bool):
+        """Ruta 1: Interactions API con File Search (anotaciones genuinas de file_citation)."""
+        def call(level):
+            kwargs = {"generation_config": {"thinking_level": level}} if level else {}
+            return self.client.interactions.create(
+                model=model, input=prompt,
+                tools=[{"type": "file_search", "file_search_store_names": [store]}], **kwargs)
+        return self._parse_interaction(self._with_thinking(call, use_thinking))
+
+    def _classic(self, store: str, prompt: str, model: str, use_thinking: bool):
+        """Ruta 2 (respaldo): API clásica generateContent con la herramienta File Search."""
+        from google.genai import types
+
+        def call(level):
+            config_kwargs = {"tools": [types.Tool(file_search=types.FileSearch(file_search_store_names=[store]))]}
+            if level:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+            return self.client.models.generate_content(
+                model=model, contents=prompt, config=types.GenerateContentConfig(**config_kwargs))
+        response = self._with_thinking(call, use_thinking)
+        text = (getattr(response, "text", None) or "").strip()
+        citations, seen = [], set()
+        for candidate in getattr(response, "candidates", None) or []:
+            metadata = getattr(candidate, "grounding_metadata", None)
+            for chunk in getattr(metadata, "grounding_chunks", None) or []:
+                context = getattr(chunk, "retrieved_context", None)
+                if not context:
+                    continue
+                item = (str(getattr(context, "title", "") or ""), str(getattr(context, "text", "") or "")[:800])
+                if item not in seen:
+                    seen.add(item)
+                    citations.append({"fuente": item[0], "fragmento": item[1]})
+        if not text:
+            raise GatewayError("Gemini devolvió una respuesta vacía. Se ha conservado el avance previo")
+        return text, citations
+
+    @staticmethod
+    def _parse_interaction(response) -> tuple[str, list[dict]]:
         text_parts, citations, seen = [], [], set()
         steps = getattr(response, "steps", None) or getattr(getattr(response, "interaction", None), "steps", None) or []
         for step in steps:
@@ -268,24 +346,58 @@ class GeminiGateway:
             raise GatewayError("Gemini devolvió una respuesta vacía. Se ha conservado el avance previo")
         return output, citations
 
-    def _stream_text(self, model: str, prompt: str, temperature: float) -> str:
-        """Genera en streaming: la conexión recibe datos de forma continua y no agota el tiempo de lectura
-        mientras el modelo redacta un texto largo."""
-        from google.genai import types
-        config = types.GenerateContentConfig(temperature=temperature)
-        stream = getattr(self.client.models, "generate_content_stream", None)
-        if stream is None:
-            return (getattr(self.client.models.generate_content(model=model, contents=prompt, config=config), "text", "") or "").strip()
-        parts = []
-        for chunk in stream(model=model, contents=prompt, config=config):
-            piece = getattr(chunk, "text", None)
-            if piece:
-                parts.append(piece)
-        return "".join(parts).strip()
+    def generate(self, store: str, prompt: str, progress=None, model: str | None = None,
+                 timeout_s: float | None = None, thinking: bool = True) -> tuple[str, list[dict]]:
+        """File Search con dos rutas: Interactions API y, si esa no responde a tiempo, generateContent clásico.
 
-    def generate_text(self, prompt: str, progress=None, model: str | None = None, temperature: float = 0.2) -> str:
+        Cada ruta tiene un límite de tiempo propio. `thinking=False` (juez) deja el razonamiento del modelo por defecto.
+        """
+        limit = timeout_s or self.attempt_timeout_s
+
+        def attempt(m):
+            if progress:
+                progress(f"Consultando {m} (límite {limit:.0f}s)...")
+            try:
+                return self._bounded(lambda: self._interactions(store, prompt, m, thinking), limit)
+            except Exception as exc:
+                if not is_timeout(exc) or is_model_unavailable(exc):
+                    raise
+                if progress:
+                    progress(f"{m}: la ruta Interactions no respondió; probando la API clásica con File Search...")
+                try:
+                    return self._bounded(lambda: self._classic(store, prompt, m, thinking), limit)
+                except Exception as alt:
+                    if is_model_unavailable(alt):
+                        raise alt
+                    raise exc   # se conserva el motivo original (tiempo agotado)
+        return self._with_retry(attempt, progress=progress, model=model)
+
+    def _stream_text(self, model: str, prompt: str, temperature: float, use_thinking: bool = True) -> str:
+        """Genera en streaming: la conexión recibe datos de forma continua mientras el modelo redacta."""
+        from google.genai import types
+
+        def call(level):
+            kwargs = {"temperature": temperature}
+            if level:
+                kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+            config = types.GenerateContentConfig(**kwargs)
+            stream = getattr(self.client.models, "generate_content_stream", None)
+            if stream is None:
+                return (getattr(self.client.models.generate_content(model=model, contents=prompt, config=config), "text", "") or "").strip()
+            parts = []
+            for chunk in stream(model=model, contents=prompt, config=config):
+                piece = getattr(chunk, "text", None)
+                if piece:
+                    parts.append(piece)
+            return "".join(parts).strip()
+        return self._with_thinking(call, use_thinking)
+
+    def generate_text(self, prompt: str, progress=None, model: str | None = None, temperature: float = 0.2,
+                      timeout_s: float | None = None, thinking: bool = True) -> str:
         """Generación sin File Search: para redactar a partir de texto ya recuperado (más rápida)."""
-        result = self._with_retry(lambda m: self._stream_text(m, prompt, temperature), progress=progress, model=model)
+        limit = timeout_s or self.attempt_timeout_s
+        result = self._with_retry(lambda m: self._bounded(lambda: self._stream_text(m, prompt, temperature, thinking), limit),
+                                  progress=progress, model=model)
         if not result:
             raise GatewayError("Gemini devolvió una respuesta vacía. Se ha conservado el avance previo")
         return result
