@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from investigap import storage
-from investigap.config import JOB_BUDGET_S, PARALLEL_SECTIONS
+from investigap.config import JOB_BUDGET_S, PARALLEL_SECTIONS, ATTEMPT_TIMEOUT_S
 from investigap.file_search import GatewayError, is_retryable
 from investigap.pipeline import run_case
 from investigap.judge import audit_case
@@ -32,8 +32,8 @@ def is_interrupted(case: dict) -> bool:
     return case.get("status") == "en curso" and not is_running(case["id"])
 
 
-# (concurrencia, modo compacto): cada ronda es más conservadora que la anterior.
-ROUNDS = [(PARALLEL_SECTIONS, False), (2, True), (1, True)]
+# (concurrencia, modo compacto, límite por intento en s): cada ronda es más conservadora y más paciente.
+ROUNDS = [(PARALLEL_SECTIONS, False, ATTEMPT_TIMEOUT_S), (2, True, ATTEMPT_TIMEOUT_S * 1.7), (1, True, ATTEMPT_TIMEOUT_S * 2.7)]
 
 
 def _recoverable(exc: Exception) -> bool:
@@ -53,12 +53,14 @@ def execute(case_id: str, gateway, *, audit: bool = True, sleep=time.sleep, budg
     started = time.monotonic()
     case = storage.get_case(case_id)
     if case and case.get("status") != "completo":
-        for number, (workers, compact) in enumerate(rounds, 1):
+        for number, (workers, compact, timeout) in enumerate(rounds, 1):
             storage.patch_case(case_id, status="en curso", error="")
             try:
                 if number > 1:
                     storage.append_log(case_id, f"Ronda {number}/{len(rounds)}: concurrencia {workers}"
-                                                f"{', textos más compactos' if compact else ''}")
+                                                f"{', textos más compactos' if compact else ''}, límite {timeout:.0f}s por intento")
+                if hasattr(gateway, "attempt_timeout_s"):
+                    gateway.attempt_timeout_s = timeout
                 run_case(case_id, gateway, workers=workers, compact=compact)
                 break
             except Exception as exc:
