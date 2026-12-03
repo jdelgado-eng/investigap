@@ -7,9 +7,9 @@ Flujo (todo en el backend, sin calificación manual):
      LISTA de ítems evaluados (no solo totales). Python valida el JSON, cuenta y aplica las
      fórmulas. Así cada porcentaje es auditable y el investigador puede revisar los ítems.
 
-Límites que conviene declarar:
+Límites que conviene declarar en el informe:
 - Es una evaluación automática: valida contra el corpus, pero un juez LLM también puede
-  equivocarse. Conviene contrastar una submuestra con juicio humano (p. ej. κ de Cohen).
+  equivocarse. Conviene contrastar una submuestra con juicio humano (por ejemplo κ de Cohen).
 - Se usa un modelo distinto al redactor (config.JUDGE_MODEL) para reducir el sesgo de
   autoevaluación, y se audita una muestra acotada de ítems por categoría (MAX_*).
 - «Brecha ya resuelta en los textos» se cuenta como inferencia no sustentada (TAR).
@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import re
 from investigap import citations, storage
-from investigap.config import JUDGE_MODEL
+from investigap.config import JUDGE_MODEL, JUDGE_TIMEOUT_S
 from investigap.metrics import model_metrics
 from investigap.pdf_metadata import first_page_text
 
@@ -173,8 +173,10 @@ def _ask_json(gateway, prompt: str, *, store: str | None, progress=None) -> dict
     """Pide JSON; si no es válido, un único reintento de reparación."""
     def call(p):
         if store:
-            return gateway.generate(store, p, progress=progress, model=JUDGE_MODEL)[0]
-        return gateway.generate_text(p, progress=progress, model=JUDGE_MODEL, temperature=0)
+            return gateway.generate(store, p, progress=progress, model=JUDGE_MODEL,
+                                    timeout_s=JUDGE_TIMEOUT_S, thinking=False)[0]
+        return gateway.generate_text(p, progress=progress, model=JUDGE_MODEL, temperature=0,
+                                     timeout_s=JUDGE_TIMEOUT_S, thinking=False)
     raw = call(prompt)
     try:
         return extract_json(raw)
