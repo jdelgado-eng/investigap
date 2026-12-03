@@ -155,3 +155,50 @@ def test_reset_disabled_without_smtp(mails, monkeypatch):
     monkeypatch.setattr(auth, "DEV_SHOW_CODE", False)
     with pytest.raises(ValueError, match="no está disponible"):
         auth.start_password_reset("ana@uni.pe")
+
+
+# ── Sesión que sobrevive a recargar la página ────────────────────────────────
+def test_session_token_restores_user_and_is_stored_hashed(mails):
+    sent, send = mails
+    _make_account(sent, send)
+    token = auth.create_session("ana@uni.pe", "Ana Torres")
+    assert auth.resume_session(token) == ("Ana Torres", "ana@uni.pe")
+    with storage.db() as conn:
+        stored = conn.execute("SELECT token_hash FROM sessions").fetchone()[0]
+    assert token not in stored and len(stored) == 64          # solo se guarda el hash
+
+
+def test_invalid_expired_or_revoked_tokens_are_rejected(mails, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    sent, send = mails
+    _make_account(sent, send)
+    assert auth.resume_session(None) is None and auth.resume_session("inventado") is None
+    assert auth.resume_session("x" * 500) is None
+    token = auth.create_session("ana@uni.pe", "Ana Torres")
+    auth.end_session(token)
+    assert auth.resume_session(token) is None                  # «Cerrar sesión» lo revoca
+    token = auth.create_session("ana@uni.pe", "Ana Torres")
+    monkeypatch.setattr(auth, "_now", lambda: datetime.now(timezone.utc) + timedelta(hours=13))
+    assert auth.resume_session(token) is None                  # inactividad > 12 h
+
+
+def test_activity_extends_the_window_but_not_past_the_absolute_cap(mails, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    sent, send = mails
+    _make_account(sent, send)
+    token = auth.create_session("ana@uni.pe", "Ana Torres")
+    base = datetime.now(timezone.utc)
+    for hours in (10, 20, 30):                                  # cada visita renueva las 12 h
+        monkeypatch.setattr(auth, "_now", lambda h=hours: base + timedelta(hours=h))
+        assert auth.resume_session(token) is not None
+    monkeypatch.setattr(auth, "_now", lambda: base + timedelta(days=7, hours=1))
+    assert auth.resume_session(token) is None                  # tope absoluto de 7 días
+
+
+def test_password_reset_revokes_existing_sessions(mails):
+    sent, send = mails
+    _make_account(sent, send)
+    token = auth.create_session("ana@uni.pe", "Ana Torres")
+    auth.start_password_reset("ana@uni.pe", send=send)
+    auth.confirm_password_reset("ana@uni.pe", _code(sent), "nueva-clave-larga-2")
+    assert auth.resume_session(token) is None
