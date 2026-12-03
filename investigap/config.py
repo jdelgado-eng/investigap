@@ -36,7 +36,7 @@ DB_PATH = DATA_DIR / "investigap.sqlite3"
 # modelo distinto reduce el sesgo de autoevaluación del patrón LLM-as-a-Judge.
 # Google retira modelos con el tiempo («no longer available to new users»): los nombres de
 # abajo pueden quedar obsoletos. Todos se pueden cambiar sin tocar el código, en
-# .streamlit/secrets.toml (p. ej. INVESTIGAP_JUDGE_MODEL = "gemini-3.8-flash") o como variable
+# .streamlit/secrets.toml (por ejemplo, INVESTIGAP_JUDGE_MODEL = "gemini-3.8-flash") o como variable
 # de entorno. `python diagnostico_gemini.py` muestra qué modelos responden con TU clave.
 # Si un modelo no existe o no está disponible, la pasarela pasa sola al siguiente.
 MODEL_DEFAULT = _setting("INVESTIGAP_MODEL", "gemini-3.5-flash")
@@ -48,7 +48,16 @@ GEMINI_MAX_RETRIES = int(_setting("INVESTIGAP_MAX_RETRIES", "2"))   # por modelo
 GEMINI_BACKOFF_BASE = 3.0        # segundos; espera = base * 2**intento (+ jitter)
 GEMINI_TIMEOUT_MS = int(_setting("INVESTIGAP_TIMEOUT_MS", "180000"))  # por llamada
 # Tope de tiempo total por operación (reintentos + respaldos). Evita esperas de 5+ minutos.
-GEMINI_CALL_DEADLINE_S = float(_setting("INVESTIGAP_CALL_DEADLINE_S", "330"))
+GEMINI_CALL_DEADLINE_S = float(_setting("INVESTIGAP_CALL_DEADLINE_S", "420"))
+# Límite PROPIO de tiempo por intento (el timeout del SDK no es fiable: en una prueba real una sola
+# llamada tardó 6 min 18 s con un timeout configurado de 3 min). Cada ronda de reintento sube el límite.
+ATTEMPT_TIMEOUT_S = float(_setting("INVESTIGAP_ATTEMPT_TIMEOUT_S", "90"))
+JUDGE_TIMEOUT_S = float(_setting("INVESTIGAP_JUDGE_TIMEOUT_S", "240"))
+# Nivel de «razonamiento» de los modelos Gemini 3 al REDACTAR (low = respuestas bastante más rápidas).
+# Vacío = no se envía. Si el modelo no lo admite, la pasarela lo desactiva sola y reintenta sin él.
+THINKING_LEVEL = (_setting("INVESTIGAP_THINKING_LEVEL", "low") or "").strip() or None
+# Sesión que sobrevive a recargar la página (horas sin actividad).
+SESSION_TTL_HOURS = float(_setting("INVESTIGAP_SESSION_HOURS", "12"))
 # Rondas automáticas: si una sección agota el tiempo, el propio trabajo repite SOLO lo pendiente con
 # menos concurrencia y textos más cortos (ver jobs.py). Tope total de tiempo por caso:
 JOB_BUDGET_S = float(_setting("INVESTIGAP_JOB_BUDGET_S", "1200"))
