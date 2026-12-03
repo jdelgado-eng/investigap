@@ -28,13 +28,13 @@ class DummyGateway:
         assert {d["metadata"]["paper_id"] for d in self.docs} == set(paper_ids)
         return list(self.docs)
 
-    def generate(self, store, prompt, progress=None, model=None):
+    def generate(self, store, prompt, progress=None, model=None, timeout_s=None, thinking=True):
         self.search_prompts.append(prompt)
         if self.fail_section and f"«{self.fail_section}»" in prompt:
             raise RuntimeError("Fallo simulado en una sección")
         return "## Título que sobra\nTexto con (Torres & Paz, 2025).\n\n### Subtema\nMás texto.", [{"fuente": "a.pdf", "fragmento": "x"}]
 
-    def generate_text(self, prompt, progress=None, model=None, temperature=0.2):
+    def generate_text(self, prompt, progress=None, model=None, temperature=0.2, timeout_s=None, thinking=True):
         self.text_prompts.append(prompt)
         return FRONT if "TITULO_EN" in prompt else "Texto de redacción final (Solis, 2024)."
 
