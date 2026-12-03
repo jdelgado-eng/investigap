@@ -1,6 +1,6 @@
 """Pantalla de acceso centrada, con verificación de correo en el alta."""
 import streamlit as st
-from investigap.auth_service import (login, start_registration, confirm_registration, start_password_reset,
+from investigap.auth_service import (create_session, login, start_registration, confirm_registration, start_password_reset,
                                      confirm_password_reset, GENERIC_RESET_MESSAGE)
 from investigap.config import SIGNUP_CODE_TTL_MIN
 from investigap.ui.common import render_footer
@@ -12,6 +12,7 @@ def _open_session(name: str, email: str):
     st.session_state.user_role = "Investigador registrado"
     st.session_state.user_email = email.strip().lower()
     st.session_state.pop("pending_signup", None)
+    st.query_params["s"] = create_session(email, name)   # permite restaurar la sesión al recargar
     st.rerun()
 
 
