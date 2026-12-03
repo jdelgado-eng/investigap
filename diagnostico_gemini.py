@@ -81,3 +81,56 @@ print(f'INVESTIGAP_MODEL = "{good[0]}"')
 print(f'INVESTIGAP_MODEL_FALLBACKS = "{",".join(good[1:3])}"')
 print(f'INVESTIGAP_JUDGE_MODEL = "{good[1] if len(good) > 1 else good[0]}"   # idealmente distinto del redactor')
 print("\nNota: esta prueba no verifica File Search; la pasarela salta sola a otro modelo si uno no lo admite.")
+
+
+# ───────────────────────────────────────────────────────────────────────────────────────────────
+# Prueba de File Search de extremo a extremo:  python diagnostico_gemini.py --filesearch
+# Crea un store con un PDF diminuto y mide cada ruta con y sin «thinking». Usa el MISMO código que la app,
+# así que los tiempos son los que verá tu reporte. Borra el store al terminar.
+# ───────────────────────────────────────────────────────────────────────────────────────────────
+if "--filesearch" in sys.argv:
+    import hashlib, tempfile
+    from io import BytesIO
+    from reportlab.pdfgen import canvas
+    from investigap.file_search import GeminiGateway
+
+    pdf = BytesIO()
+    page = canvas.Canvas(pdf)
+    page.setFont("Helvetica", 11)
+    for i, line in enumerate(["Large language models for systematic reviews: a pilot study.",
+                              "Authors: Ana Torres and Daniel Paz. Published 2025.",
+                              "Method: retrieval-augmented generation over 40 full-text articles.",
+                              "Result: 87.9% of answers were scientifically correct.",
+                              "Limitation: only English-language open-access papers were included."]):
+        page.drawString(60, 780 - 18 * i, line)
+    page.save()
+    path = Path(tempfile.gettempdir()) / "investigap_diag.pdf"
+    path.write_bytes(pdf.getvalue())
+    paper = {"id": "diag1", "sha256": hashlib.sha256(pdf.getvalue()).hexdigest(), "filename": "diag.pdf", "path": str(path)}
+
+    gw = GeminiGateway(key, model=good[0], fallbacks=[], thinking_level=None)
+    t = time.time()
+    store = gw.create_store("InvestiGAP-diagnostico")
+    gw.import_pdf(store, paper)
+    gw.wait_documents(store, ["diag1"], timeout=120)
+    print(f"\nFile Search: store creado e indexado en {time.time() - t:.1f}s")
+    question = "Resume en 120 palabras el método y los resultados del documento, citando (Torres & Paz, 2025)."
+    print(f"{'ruta':14s} {'modelo':24s} {'thinking':9s} tiempo")
+    for model in dict.fromkeys(good[:2]):
+        for route in ("_interactions", "_classic"):
+            for level in (None, "low"):
+                gw.thinking_level, gw._thinking_ok = level, True
+                t = time.time()
+                try:
+                    gw._bounded(lambda: getattr(gw, route)(store, question, model, True), 150)
+                    outcome = f"{time.time() - t:5.1f}s"
+                except Exception as e:
+                    outcome = f"FALLÓ a los {time.time() - t:.0f}s: {type(e).__name__}: {str(e)[:70]}"
+                print(f"{route[1:]:14s} {model:24s} {str(level):9s} {outcome}")
+    try:
+        gw.delete_store(store)
+        print("Store de prueba eliminado.")
+    except Exception as e:
+        print("No se pudo borrar el store de prueba:", e)
+    print("\nLectura: si «interactions» tarda mucho y «classic» no, usa el respaldo clásico (ya incluido). "
+          "Si «low» es bastante más rápido, déjalo (valor por defecto). Si ambas rutas tardan > 60 s, es el modelo/cuota/red.")
